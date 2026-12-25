@@ -138,7 +138,7 @@ function PutBoombox(model, coords, heading, type, itemName)
     isPlacing = false
     if canPlace then
         DeleteObject(CreatedObjects)
-        TriggerServerEvent("snipe-boombox:server:addNewBoombox", coords, model, itemName, heading)
+        TriggerServerEvent("snipe-boombox:server:addNewBoombox", coords, itemName, heading)
     end
 end
 

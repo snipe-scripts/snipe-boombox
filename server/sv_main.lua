@@ -42,48 +42,139 @@ local function getuuid()
     end)
 end
 
-RegisterServerEvent('snipe-boombox:server:addNewBoombox', function(loc, model, itemName, heading)
+local MAX_INTERACT_DISTANCE = 10.0
+local MAX_URL_LENGTH = 500
+
+-- Player positions are only known to the server when OneSync is on
+local oneSyncEnabled = GetConvar("onesync", "off") ~= "off"
+
+-- Boomboxes that are being picked up right now, so that two pickups at once can't both pay out
+local pickupsInProgress = {}
+
+local function IsNearCoords(source, coords)
+    if not oneSyncEnabled then
+        return true
+    end
+
+    return #(GetEntityCoords(GetPlayerPed(source)) - coords) <= MAX_INTERACT_DISTANCE
+end
+
+local function IsValidCoords(coords)
+    if type(coords) ~= "vector3" then
+        return false
+    end
+
+    -- NaN is the only value that is not equal to itself
+    return coords.x == coords.x and coords.y == coords.y and coords.z == coords.z
+end
+
+local function GetBoombox(uuid)
+    if type(uuid) ~= "string" then
+        return nil
+    end
+
+    for index, boombox in ipairs(BoomboxTable) do
+        if boombox.uuid == uuid then
+            return boombox, index
+        end
+    end
+
+    return nil
+end
+
+-- Returns the boombox only when this player owns it or is listed in Config.Identifiers
+local function GetControllableBoombox(source, uuid)
+    local boombox = GetBoombox(uuid)
+
+    if not boombox then
+        return nil
+    end
+
+    local identifier = GetPlayerFrameworkIdentifier(source)
+
+    if not identifier then
+        return nil
+    end
+
+    if boombox.citizenid == identifier or HasPerms(source) then
+        return boombox
+    end
+
+    return nil
+end
+
+-- The client only says which item it places and where. The prop and the distance come from the config.
+RegisterServerEvent('snipe-boombox:server:addNewBoombox', function(loc, itemName, heading)
     local source = source
+    local itemConfig = itemName and ItemTable[itemName]
+
+    if not itemConfig or not IsValidCoords(loc) then
+        return
+    end
+
+    if not IsNearCoords(source, loc) then
+        ShowNotification(source, "Too far", "error")
+        return
+    end
+
+    if type(heading) ~= "number" or not (heading >= 0.0 and heading <= 360.0) then
+        heading = 0.0
+    end
+
+    local identifier = GetPlayerFrameworkIdentifier(source)
+
+    if not identifier then
+        return
+    end
+
     if RemoveItem(source, itemName, 1) then
         local tableInfo = {}
         tableInfo.coords = loc
-        tableInfo.model = model
+        tableInfo.model = itemConfig.prop
         tableInfo.heading = heading
         tableInfo.uuid = getuuid()
-        tableInfo.citizenid = GetPlayerFrameworkIdentifier(source)
+        tableInfo.citizenid = identifier
         tableInfo.item = itemName
-        tableInfo.distance = ItemTable[itemName].distance
+        tableInfo.distance = itemConfig.distance
         table.insert(BoomboxTable, tableInfo)
         StoreBoomboxTable()
         TriggerClientEvent('snipe-boombox:client:addNewBoombox', -1, tableInfo)
     end
 end)
 
-RegisterServerEvent('snipe-boombox:server:pickup', function(id, coords, item)
+-- The client only says which boombox it picks up. The item it gets back is the one saved when it was placed.
+RegisterServerEvent('snipe-boombox:server:pickup', function(uuid)
     local source = source
+    local boombox = GetControllableBoombox(source, uuid)
 
-    if BoomboxTable[id] then
-        if BoomboxTable[id].coords == coords then
-            table.remove(BoomboxTable, id)
-            StoreBoomboxTable()
-            AddItem(source, item, 1)
-            TriggerClientEvent('snipe-boombox:client:deleteBoombox', -1, id, action)
-        else
-            for k,v in ipairs(BoomboxTable) do
-                if v.coords == coords then
-                    table.remove(BoomboxTable,k)
-                    StoreBoomboxTable()
-                    AddItem(source, item, 1)
-                    TriggerClientEvent('snipe-boombox:client:deleteBoombox', -1, k, action)
-                    return
-                end
-            end
-        end
+    if not boombox or pickupsInProgress[uuid] then
+        return
     end
-    
+
+    if not IsNearCoords(source, boombox.coords) then
+        ShowNotification(source, "Too far", "error")
+        return
+    end
+
+    pickupsInProgress[uuid] = true
+    local added = AddItem(source, boombox.item, 1)
+    pickupsInProgress[uuid] = nil
+
+    if not added then
+        ShowNotification(source, "Inventory Full", "error")
+        return
+    end
+
+    if sounds[uuid] then
+        exports.xsound:Destroy(-1, uuid)
+        sounds[uuid] = nil
+    end
+
+    local _, index = GetBoombox(uuid)
+    table.remove(BoomboxTable, index)
+    StoreBoomboxTable()
+    TriggerClientEvent('snipe-boombox:client:deleteBoombox', -1, index)
 end)
-
-
 
 function StoreBoomboxTable()
     SaveResourceFile(GetCurrentResourceName(), "boombox.json", json.encode(BoomboxTable), -1)
@@ -93,22 +184,37 @@ function ShowNotification(source, msg, type)
     TriggerClientEvent("ox_lib:notify", source, {description=msg, type=type})
 end
 
-RegisterServerEvent("snipe-boombox:server:playSounds", function(objectData, url)
-    exports.xsound:Destroy(-1, objectData.uuid)
+RegisterServerEvent("snipe-boombox:server:playSounds", function(uuid, url)
+    local source = source
+    local boombox = GetControllableBoombox(source, uuid)
+
+    if not boombox then
+        return
+    end
+
+    if type(url) ~= "string" or #url > MAX_URL_LENGTH or not url:find("^https?://") then
+        ShowNotification(source, "Invalid link", "error")
+        return
+    end
+
+    exports.xsound:Destroy(-1, boombox.uuid)
     exports.xsound:PlayUrlPos(
         -1,
-        objectData.uuid, -- uniqueId
+        boombox.uuid, -- uniqueId
         url, -- sound URL/file name
         0.3, -- volume
-        vector3(objectData.coords.x, objectData.coords.y, objectData.coords.z), -- position
+        boombox.coords, -- position
         false -- looped
     )
-    exports.xsound:Distance(-1, objectData.uuid, objectData.distance)
-    sounds[objectData.uuid] = url
+    exports.xsound:Distance(-1, boombox.uuid, boombox.distance)
+    sounds[boombox.uuid] = url
 end)
 
-
 RegisterServerEvent("snipe-boombox:server:musicAction", function(uuid, action)
+    if not GetControllableBoombox(source, uuid) then
+        return
+    end
+
     if action == "pause" then
         exports.xsound:Pause(-1, uuid)
     elseif action == "resume" then
@@ -120,6 +226,14 @@ RegisterServerEvent("snipe-boombox:server:musicAction", function(uuid, action)
 end)
 
 RegisterServerEvent("snipe-boombox:server:modifyVolume", function(uuid, volume)
+    if not GetControllableBoombox(source, uuid) then
+        return
+    end
+
+    if type(volume) ~= "number" or not (volume >= 0.0 and volume <= 1.0) then
+        return
+    end
+
     exports.xsound:setVolume(-1, uuid, volume)
 end)
 
@@ -136,30 +250,17 @@ lib.callback.register("snipe-boombox:server:isAdmin", function(source)
 end)
 
 function HasPerms(source)
-    local returnValue = false
-    for k, v in pairs(Config.Identifiers) do
-        local identifiers = GetPlayerIdentifiers(source)
-        for _, id in pairs(identifiers) do
-            if string.find(id, k) then
-                return true
-            end
-        end
-        if Config.Framework == "esx" then
-            local xPlayer = ESX.GetPlayerFromId(source)
-            if xPlayer ~= nil then
-                if xPlayer.identifier == k then
-                    return true
-                end
-            end
-        end
-        if Config.Framework == "qb" then
-            local xPlayer = QBCore.Functions.GetPlayer(source)
-            if xPlayer ~= nil then
-                if xPlayer.PlayerData.citizenid == k then
-                    return true
-                end
-            end
+    for _, identifier in pairs(GetPlayerIdentifiers(source)) do
+        if Config.Identifiers[identifier] then
+            return true
         end
     end
-    return returnValue
+
+    local frameworkIdentifier = GetPlayerFrameworkIdentifier(source)
+
+    if frameworkIdentifier and Config.Identifiers[frameworkIdentifier] then
+        return true
+    end
+
+    return false
 end
