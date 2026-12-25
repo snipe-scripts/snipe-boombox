@@ -108,7 +108,7 @@ function PlayMusic(objectData)
     })
     if not input then return end
 	if not input[1] then return end
-    TriggerServerEvent("snipe-boombox:server:playSounds", objectData, input[1])
+    TriggerServerEvent("snipe-boombox:server:playSounds", objectData.uuid, input[1])
 end
 
 function Volume(v)
@@ -137,15 +137,12 @@ end
 
 -- RegisterNetEvent("snipe-boombox:client:pickup", function(data)
 function Pickup(data)
-    local index = 0
 	if BoomboxTable then
 		for k, v in ipairs(BoomboxTable) do
 			if v.obj == data  then
                 local data = lib.callback.await('snipe-boombox:server:checkCitizenId',false, v.citizenid)
                 if data or isAdmin then
-                    index = k
-                    TriggerServerEvent("snipe-boombox:server:musicAction", v.uuid, "stop")
-                    TriggerServerEvent("snipe-boombox:server:pickup", index, v.coords, v.item)
+                    TriggerServerEvent("snipe-boombox:server:pickup", v.uuid)
                 else
                     ShowNotification("Not your boombox", "error")
                 end
